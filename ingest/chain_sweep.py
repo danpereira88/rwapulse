@@ -464,27 +464,85 @@ def _per_token(read_one, addresses: list, issuer_held: float = 0.0) -> dict:
     return out
 
 
-def xrpl_read(address: str) -> float:
+# Issuer-controlled wallets holding unsold inventory on the XRP Ledger, by
+# issuer. Checked by hand on an explorer (label + transfer history); each one is
+# passed to gateway_balances as a "hotwallet", so its balance is reported apart
+# from what others hold. Add a wallet only with evidence it is the issuer's.
+XRPL_ISSUER_WALLETS = {
+    # OpenEden TBILL (TBL): "OpenEden (1)" on XRPSCAN, held 9.89B of 9.90B TBL on
+    # 8 Dec 2026 while the one outside holder had 9.8M. Checked 2026-12-08.
+    "rJNE2NNz83GJYtWVLwMvchDWEon3huWnFn": ["rB56JZWRKvpWNeyqM3QYfZwW4fS9YEyPWM"],
+}
+XRPL_CONCENTRATION_FLAG = 0.90   # one unlisted wallet holding more than this = likely inventory
+
+
+def _xrpl_issued(issuer: str, currency: str) -> dict:
+    """{"supply", "issuer_held", "error"} for one issued currency."""
+    from ingest.rwa_supply import XRPL_RPCS, _xrpl_currency_matches
+    urls = _rpcs("xrp", XRPL_RPCS)
+    hot = XRPL_ISSUER_WALLETS.get(issuer, [])
+    p = {"account": issuer, "ledger_index": "validated", "strict": True}
+    if hot:
+        p["hotwallet"] = hot
+    res = jsonrpc(urls, "gateway_balances", [p])
+    obl = sum(float(v) for k, v in (res.get("obligations") or {}).items()
+              if currency and _xrpl_currency_matches(k, currency))
+    held = 0.0
+    for wallet_bals in (res.get("balances") or {}).values():   # the listed issuer wallets
+        held += sum(float(b["value"]) for b in wallet_bals if _xrpl_currency_matches(b["currency"], currency))
+    if not obl and not held:
+        raise ValueError(f"currency {currency!r} not issued by {issuer}")
+    # Unlisted inventory check: does one other wallet hold nearly everything?
+    lines = jsonrpc(urls, "account_lines", [{"account": issuer, "ledger_index": "validated", "limit": 400}]).get("lines", [])
+    top = max((-float(l["balance"]) for l in lines
+               if _xrpl_currency_matches(l["currency"], currency) and l["account"] not in hot), default=0.0)
+    total = obl + held
+    if total > 0 and top / total > XRPL_CONCENTRATION_FLAG:
+        return {"supply": total, "issuer_held": None,
+                "error": None, "note": f"one wallet holds {top / total:.0%}: issuer inventory not confirmed"}
+    return {"supply": total, "issuer_held": held, "error": None}
+
+
+def _xrpl_split(address: str):
+    a = address.strip()
+    for sep in (".", "-", ":", "+"):
+        if sep in a:
+            x, y = a.split(sep, 1)
+            return (x, y) if y.startswith("r") else (y, x)
+    return _XRPL_SYMBOL.get(a, ""), a
+
+
+def xrpl_read(address: str) -> dict:
     """Supply on the XRP Ledger. CoinGecko lists issued currencies as the
     issuer (r…), or CUR.r… / CUR-r… / r…+CUR; Multi-Purpose Tokens as their
-    48-hex-character issuance id. The issuing account can't hold its own token,
-    so both figures are already net of the issuer."""
-    from ingest.rwa_supply import xrpl_supply, XRPL_RPCS
+    48-hex-character issuance id. The issuing account can't hold its own token;
+    known issuer inventory wallets (XRPL_ISSUER_WALLETS) are netted out, and a
+    token where one other wallet holds nearly everything is flagged unconfirmed."""
+    from ingest.rwa_supply import XRPL_RPCS
     a = address.strip()
     if len(a) == 48 and all(c in "0123456789abcdefABCDEF" for c in a):
         node = jsonrpc(_rpcs("xrp", XRPL_RPCS), "ledger_entry",
                        [{"mpt_issuance": a, "ledger_index": "validated"}])["node"]
-        return int(node.get("OutstandingAmount") or 0) / 10 ** int(node.get("AssetScale") or 0)
-    if a.startswith("r") and not any(sep in a for sep in ".-:+"):
-        return xrpl_supply(a, _XRPL_SYMBOL.get(a, ""))
-    return xrpl_supply(a)
+        return {"supply": int(node.get("OutstandingAmount") or 0) / 10 ** int(node.get("AssetScale") or 0),
+                "issuer_held": 0.0, "error": None}
+    currency, issuer = _xrpl_split(a)
+    if not issuer.startswith("r"):
+        raise ValueError(f"unrecognised XRPL id {address!r}")
+    return _xrpl_issued(issuer, currency)
 
 
 _XRPL_SYMBOL = {}   # issuer-only address -> CoinGecko symbol, filled per sweep
 
 
 def read_xrpl_many(addresses: list) -> dict:
-    return _per_token(xrpl_read, addresses)
+    out = {}
+    for a in addresses:
+        try:
+            out[a] = xrpl_read(a)
+        except Exception as e:
+            out[a] = {"supply": None, "issuer_held": None, "error": f"read failed: {str(e)[:200]}"}
+        time.sleep(NON_EVM_PAUSE)
+    return out
 
 
 def read_stellar_many(addresses: list) -> dict:
@@ -515,7 +573,7 @@ SWEEP_PLATFORMS = ("solana", *EVM_SWEEP, "xrp", "stellar", "aptos", "sui")
 NETTING = {
     "solana": "mint authority wallets",
     **{p: "owner and role wallets (minter, burner, pauser)" for p in EVM_SWEEP},
-    "xrp": "issuer (structural); distribution wallets still counted",
+    "xrp": "issuer (structural) and known issuer inventory wallets",
     "stellar": "issuer (structural); distribution wallets still counted",
     "aptos": "none — total supply",
     "sui": "none — total supply",
@@ -567,7 +625,9 @@ def sweep(platforms=SWEEP_PLATFORMS) -> pd.DataFrame:
             rd = reads.get(addr) or {"supply": None, "issuer_held": None, "error": "not read"}
             amt, held, err = rd["supply"], rd["issuer_held"], rd["error"]
             circ = max(amt - held, 0.0) if amt is not None and held is not None else None
-            status = err or ("ok" if held is not None else "ok, issuer holdings not read")
+            status = err or ("ok" if held is not None else
+                             f"ok, issuer holdings not read ({rd['note']})" if rd.get("note") else
+                             "ok, issuer holdings not read")
             price = coin.get("price")
             rows.append({"platform": platform, "coingecko_id": cg_id, "name": coin.get("name"),
                          "symbol": coin.get("symbol"), "address": addr, "asset_class": cls, "issuer": issuer,
@@ -585,7 +645,7 @@ def sweep(platforms=SWEEP_PLATFORMS) -> pd.DataFrame:
             # Unreadable tokens (RPC failures) and unread issuer wallets both
             # bias the totals; past the threshold, keep last week's sweep.
             bad = (~df["status"].str.startswith("ok")) & (df["status"] != "no price") \
-                | (df["status"] == "ok, issuer holdings not read")
+                | df["status"].str.startswith("ok, issuer holdings not read")
             share = bad.mean()
             log.info(f"{platform}: {len(df)} RWA tokens, {len(ok)} read, ${ok['value_usd'].sum() / 1e9:.2f}B "
                      f"circulating (${ok['minted_value_usd'].sum() / 1e9:.2f}B minted), {share:.0%} incomplete")
