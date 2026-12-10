@@ -1,0 +1,26 @@
+name: Asset utility research
+on:
+  push:
+    branches: [asset-utility-research]
+    paths: ['explore/asset_utility.py','tests/test_asset_utility.py','.github/workflows/asset-utility.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  read-horizon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'web3>=7,<8'
+      - run: python -m unittest discover -s tests -p test_asset_utility.py -v
+      - run: python -m explore.asset_utility --event-blocks 5000
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: asset-utility-snapshot
+          path: utility-output/
+          if-no-files-found: warn
